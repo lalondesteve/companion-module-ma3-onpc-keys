@@ -1,4 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 type Log = (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void
 
@@ -7,6 +10,81 @@ const DEFAULT_RESTART_DELAY_MS = 3000
 // Prompt the terminal prints once logged in, e.g. "Admin[Fixture]>" or "Admin@ShowData>".
 const PROMPT = /[A-Za-z0-9_ .-]+(\[[^\]]*\]|@\S*)>/
 const HOST_RE = /^[A-Za-z0-9.:_-]+$/
+
+/** Compare version strings like "2.10.0.0" vs "2.5.1.1" numerically descending. */
+export function compareVersionsDesc(a: string, b: string): number {
+	const pa = (a.match(/\d+/g) ?? []).map(Number)
+	const pb = (b.match(/\d+/g) ?? []).map(Number)
+	const len = Math.max(pa.length, pb.length)
+	for (let i = 0; i < len; i++) {
+		const diff = (pb[i] ?? 0) - (pa[i] ?? 0)
+		if (diff !== 0) return diff
+	}
+	return b.localeCompare(a)
+}
+
+/**
+ * Resolve the grandMA3 Terminal executable path. When `configured` is blank, scans standard
+ * install locations and returns the newest installed version, or `undefined` if none is found.
+ */
+export function resolveTerminalPath(
+	configured: string,
+	platform: NodeJS.Platform = process.platform,
+	searchDirs?: readonly string[],
+): string | undefined {
+	const explicit = configured.trim()
+	if (explicit !== '') return explicit
+
+	if (platform === 'darwin') {
+		const dirs = searchDirs ?? ['/Applications', join(homedir(), 'Applications')]
+		const candidates: Array<{ name: string; exe: string }> = []
+		for (const dir of dirs) {
+			let entries: string[]
+			try {
+				entries = readdirSync(dir)
+			} catch {
+				continue
+			}
+			for (const entry of entries) {
+				if (!/^grandMA3 Terminal.*\.app$/i.test(entry)) continue
+				const exe = join(dir, entry, 'Contents', 'MacOS', 'app_terminal')
+				if (existsSync(exe)) candidates.push({ name: entry, exe })
+			}
+		}
+		candidates.sort((a, b) => compareVersionsDesc(a.name, b.name))
+		return candidates[0]?.exe
+	}
+
+	if (platform === 'win32') {
+		const dirs = searchDirs ?? ['C:\\Program Files\\MALightingTechnology']
+		const candidates: Array<{ name: string; exe: string }> = []
+		for (const dir of dirs) {
+			let entries: string[]
+			try {
+				entries = readdirSync(dir)
+			} catch {
+				continue
+			}
+			for (const entry of entries) {
+				if (!/^gma3_/i.test(entry)) continue
+				for (const rel of [
+					join(dir, entry, 'shared', 'bin', 'app_terminal.exe'),
+					join(dir, entry, 'bin', 'app_terminal.exe'),
+					join(dir, entry, 'app_terminal.exe'),
+				]) {
+					if (existsSync(rel)) {
+						candidates.push({ name: entry, exe: rel })
+						break
+					}
+				}
+			}
+		}
+		candidates.sort((a, b) => compareVersionsDesc(a.name, b.name))
+		return candidates[0]?.exe
+	}
+
+	return undefined
+}
 
 /**
  * A long-lived grandMA3 Terminal (app_terminal) session logged in with "cmdline <host>".
@@ -78,6 +156,33 @@ export class TerminalSession {
 			const onLine = (line: string) => {
 				const m = line.match(match)
 				if (m) done(() => resolve(m))
+			}
+			const onCancel = (err: Error) => done(() => reject(err))
+			const timer = setTimeout(() => done(() => reject(new Error('no answer from grandMA3 Terminal'))), timeoutMs)
+			this.listeners.add(onLine)
+			this.cancelers.add(onCancel)
+			try {
+				this.send(command)
+			} catch (e) {
+				done(() => reject(e instanceof Error ? e : new Error(String(e))))
+			}
+		})
+	}
+
+	/** Run a command and collect all output lines matching `collect` until a line matches `end`. */
+	async queryLines(command: string, collect: RegExp, end: RegExp, timeoutMs = 3000): Promise<string[]> {
+		await this.whenReady()
+		return new Promise((resolve, reject) => {
+			const collected: string[] = []
+			const done = (fn: () => void) => {
+				clearTimeout(timer)
+				this.listeners.delete(onLine)
+				this.cancelers.delete(onCancel)
+				fn()
+			}
+			const onLine = (line: string) => {
+				if (collect.test(line)) collected.push(line)
+				if (end.test(line)) done(() => resolve(collected))
 			}
 			const onCancel = (err: Error) => done(() => reject(err))
 			const timer = setTimeout(() => done(() => reject(new Error('no answer from grandMA3 Terminal'))), timeoutMs)

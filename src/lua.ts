@@ -24,6 +24,19 @@ export function validateUser(user: string): string {
 	return user
 }
 
+/**
+ * Lua snippet that assigns `p` to the target user's KeyboardShortCuts object.
+ * When `user` is blank, resolves the active GUI user from `Root().Temp.Cmdlines[1].USER`.
+ */
+function shortcutsLookupLua(user: string): string {
+	const trimmed = user.trim()
+	if (trimmed === '') {
+		return `local p=Root().Temp.Cmdlines[1] p=p and p.USER p=p and p.profile and p.profile.KeyboardShortCuts`
+	}
+	const u = validateUser(trimmed)
+	return `local p=ShowData().Users['${u}'] p=p and p.profile and p.profile.KeyboardShortCuts`
+}
+
 export function normalizeDisplay(display: number): number {
 	return Math.max(1, Math.trunc(Number(display) || 1))
 }
@@ -46,14 +59,9 @@ export function targetId(target: KeyTarget): string {
 	}
 }
 
-/** Lua command that toggles ShCuts on/off for the configured user. */
+/** Lua command that toggles ShCuts on/off for the configured (or active GUI) user. */
 export function buildShortcutsToggleLua(user: string): string {
-	const u = validateUser(user)
-	return (
-		`Lua "local u=ShowData().Users['${u}'] ` +
-		`local p=u and u.profile and u.profile.KeyboardShortCuts ` +
-		`if p then p.KeyboardShortcutsActive=not p.KeyboardShortcutsActive end"`
-	)
+	return `Lua "${shortcutsLookupLua(user)} if p then p.KeyboardShortcutsActive=not p.KeyboardShortcutsActive end"`
 }
 
 /**
@@ -61,7 +69,7 @@ export function buildShortcutsToggleLua(user: string): string {
  * special executor, Desk Lock, or raw keyboard shortcut on the configured display.
  */
 export function buildKeyLua(target: KeyTarget, down: boolean, user: string, display: number): string {
-	const u = validateUser(user)
+	const lookup = shortcutsLookupLua(user)
 	const d = normalizeDisplay(display)
 	const action = down ? 'press' : 'release'
 
@@ -78,8 +86,7 @@ export function buildKeyLua(target: KeyTarget, down: boolean, user: string, disp
 			return `Lua "Keyboard(${d},'${action}','F10',false,false,false)"`
 		}
 		return (
-			`Lua "local u=ShowData().Users['${u}'] ` +
-			`local p=u and u.profile and u.profile.KeyboardShortCuts ` +
+			`Lua "${lookup} ` +
 			`local w=p and p.KeyboardShortcutsActive if p then p.KeyboardShortcutsActive=true end ` +
 			`pcall(Keyboard,${d},'${action}','${key}',${shift},${ctrl},${alt}) ` +
 			`if p then p.KeyboardShortcutsActive=w end"`
@@ -108,8 +115,7 @@ export function buildKeyLua(target: KeyTarget, down: boolean, user: string, disp
 	// - Otherwise bind a temporary unused Ctrl+Alt+<char> entry, send Keyboard(), restore
 	//   ShCuts, and delete the temporary entry even if Set() or Keyboard() errors.
 	return (
-		`Lua "local p=ShowData().Users['${u}'] ` +
-		`p=p and p.profile and p.profile.KeyboardShortCuts ` +
+		`Lua "${lookup} ` +
 		`if not p then return end ` +
 		`local D,K,S,s,U,e=Enums.Roles.Display,'KeyCode','Shortcut','',{['']=1,None=1,F9=1,F10=1,['Ctrl+Alt+D']=1} ` +
 		`local function g(c,n) return c:Get(n,D) or '' end ` +

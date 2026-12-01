@@ -1,37 +1,60 @@
 import { randomBytes } from 'node:crypto'
 import { InstanceBase, InstanceStatus, type SomeCompanionConfigField } from '@companion-module/base'
-import { DEFAULT_CONFIG, GetConfigFields, type ModuleConfig } from './config.js'
+import {
+	DEFAULT_CONFIG,
+	GetConfigFields,
+	MIN_XKEY_POLL_INTERVAL_MS,
+	type ModuleConfig,
+	type ModuleSecrets,
+} from './config.js'
 import { UpgradeScripts } from './upgrades.js'
 import { UpdateActions, type ActionsSchema, type Phase } from './actions.js'
+import { UpdateFeedbacks, type FeedbacksSchema } from './feedbacks.js'
 import { UpdatePresets } from './presets.js'
+import { UpdateVariableDefinitions, snapshotToVariableValues, type VariablesSchema } from './variables.js'
 import { parseShortcut, type MaKey } from './keys.js'
-import { buildKeyLua, buildShortcutsToggleLua, targetId, type KeyTarget } from './lua.js'
+import { buildKeyLua, buildShortcutsToggleLua, targetId, validateUser, type KeyTarget } from './lua.js'
 import { OscSender } from './osc.js'
-import { TerminalSession } from './terminal.js'
+import { TerminalSession, resolveTerminalPath } from './terminal.js'
+import { XKeyAppearanceImages } from './xkey-images.js'
+import {
+	buildXKeysPollLua,
+	emptyXKeysSnapshot,
+	parseXKeysLines,
+	snapshotSignature,
+	type XKeySlot,
+	type XKeysPoll,
+	type XKeysSnapshot,
+} from './xkeys.js'
 
 export type ModuleSchema = {
 	config: ModuleConfig
-	secrets: undefined
+	secrets: ModuleSecrets
 	actions: ActionsSchema
-	feedbacks: Record<string, never>
-	variables: Record<string, never>
+	feedbacks: FeedbacksSchema
+	variables: VariablesSchema
 }
 
 export { UpgradeScripts }
 
 const PROBE_INTERVAL_MS = 15000
 const OSC_RETRY_INTERVAL_MS = 2000
+const QUICK_POLL_DELAY_MS = 80
 const PROBE_VAR_PREFIX = 'companion_ma3keys_probe'
 const HOST_RE = /^[A-Za-z0-9.:_-]+$/
 
 export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	config: ModuleConfig = DEFAULT_CONFIG
+	private secrets: ModuleSecrets = {}
 	private osc: OscSender | undefined
 	private terminal: TerminalSession | undefined
 	/** In auto mode: whether the last probe saw an OSC command arrive. */
 	private oscWorks = false
 	private probing = false
+	private polling = false
 	private probeTimer: NodeJS.Timeout | undefined
+	private pollTimer: NodeJS.Timeout | undefined
+	private quickPollTimer: NodeJS.Timeout | undefined
 	private pendingReleaseTimer: NodeJS.Timeout | undefined
 	/** Unique global variable per module instance so concurrent instances do not collide or accumulate vars. */
 	private readonly probeVar = `${PROBE_VAR_PREFIX}_${randomBytes(4).toString('hex')}`
@@ -43,15 +66,24 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private releasedByTeardown = new Set<string>()
 	/** Serializes press/release and lifecycle transitions so rapid events stay ordered. */
 	private sendQueue: Promise<void> = Promise.resolve()
+	/** Latest polled X-keys state (X1..X16 + active page). */
+	private xkeys: XKeysSnapshot = emptyXKeysSnapshot()
+	private xkeysSig = snapshotSignature(this.xkeys)
+	private lastXKeysPoll: XKeysPoll | undefined
+	private appearanceImages = new XKeyAppearanceImages()
+	/** User currently logged into the active TerminalSession (for detecting GUI user switches). */
+	private terminalUser = ''
 
 	constructor(internal: unknown) {
 		super(internal)
 	}
 
-	async init(config: ModuleConfig): Promise<void> {
+	async init(config: ModuleConfig, _isFirstInit?: boolean, secrets?: ModuleSecrets): Promise<void> {
 		this.updateActions()
+		this.updateFeedbacks()
+		this.updateVariableDefinitions()
 		this.updatePresets()
-		await this.configUpdated(config)
+		await this.configUpdated(config, secrets)
 	}
 
 	async destroy(): Promise<void> {
@@ -61,7 +93,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		})
 	}
 
-	async configUpdated(config: ModuleConfig): Promise<void> {
+	async configUpdated(config: ModuleConfig, secrets?: ModuleSecrets): Promise<void> {
 		await this.enqueue(async () => {
 			const nextConfig: ModuleConfig = { ...DEFAULT_CONFIG, ...config }
 			const host = nextConfig.host.trim()
@@ -72,9 +104,15 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			await this.releaseAll(sameTarget)
 			this.teardown()
 			this.config = nextConfig
-			const { transport, oscPort, terminalPath } = this.config
+			this.secrets = secrets ?? {}
 			this.oscWorks = false
+			// Connection label may change right before configUpdated(); keep preset variable refs synced.
+			this.updatePresets()
+			if (!sameTarget || nextConfig.transport === 'osc') {
+				this.applyXKeysSnapshot(emptyXKeysSnapshot())
+			}
 
+			const { transport, oscPort, terminalPath } = this.config
 			if (transport !== 'terminal') {
 				if (HOST_RE.test(host)) {
 					this.osc = new OscSender(host, oscPort)
@@ -84,8 +122,16 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				}
 			}
 			if (transport !== 'osc') {
+				const resolvedPath = resolveTerminalPath(terminalPath)
+				if (!resolvedPath) {
+					this.updateStatus(
+						InstanceStatus.ConnectionFailure,
+						'grandMA3 Terminal not found; install it or set its path in config',
+					)
+					return
+				}
 				const term = new TerminalSession(
-					terminalPath,
+					resolvedPath,
 					host,
 					(level, msg) => this.log(level, msg),
 					(ready, reason) => {
@@ -96,8 +142,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 									await this.flushPendingReleases(true)
 								}
 							})
-							void this.probe()
+							void this.onTerminalReady(term)
 						} else {
+							this.stopPolling()
 							this.refreshStatus(reason)
 						}
 					},
@@ -123,8 +170,25 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		UpdateActions(this)
 	}
 
+	updateFeedbacks(): void {
+		UpdateFeedbacks(this)
+	}
+
+	updateVariableDefinitions(): void {
+		UpdateVariableDefinitions(this)
+	}
+
 	updatePresets(): void {
 		UpdatePresets(this)
+	}
+
+	getXKeysSnapshot(): XKeysSnapshot {
+		return this.xkeys
+	}
+
+	getXKeySlot(index: number): XKeySlot | undefined {
+		if (!Number.isInteger(index) || index < 1 || index > this.xkeys.slots.length) return undefined
+		return this.xkeys.slots[index - 1]
 	}
 
 	private async enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -149,15 +213,179 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.pendingReleaseTimer.unref()
 	}
 
+	private stopPolling(): void {
+		clearInterval(this.pollTimer)
+		this.pollTimer = undefined
+		clearTimeout(this.quickPollTimer)
+		this.quickPollTimer = undefined
+		this.polling = false
+		this.lastXKeysPoll = undefined
+	}
+
+	private startPolling(term: TerminalSession): void {
+		this.stopPolling()
+		const rawInterval = Math.trunc(Number(this.config.pollInterval) || 0)
+		if (rawInterval <= 0 || this.terminal !== term || !term.ready) return
+		const intervalMs = Math.max(MIN_XKEY_POLL_INTERVAL_MS, rawInterval)
+		void this.pollXKeys(term)
+		this.pollTimer = setInterval(() => void this.pollXKeys(term), intervalMs)
+		this.pollTimer.unref()
+	}
+
+	private scheduleQuickPoll(): void {
+		const term = this.terminal
+		if (!term?.ready || Math.trunc(Number(this.config.pollInterval) || 0) <= 0) return
+		clearTimeout(this.quickPollTimer)
+		this.quickPollTimer = setTimeout(() => {
+			this.quickPollTimer = undefined
+			void this.pollXKeys(term)
+		}, QUICK_POLL_DELAY_MS)
+		this.quickPollTimer.unref()
+	}
+
 	private teardown(): void {
 		clearInterval(this.probeTimer)
 		this.probeTimer = undefined
+		this.stopPolling()
 		this.clearPendingReleaseTimer()
 		this.probing = false
+		this.terminalUser = ''
 		this.terminal?.stop()
 		this.terminal = undefined
 		this.osc?.close()
 		this.osc = undefined
+	}
+
+	/** Resolve the target user name: explicit config.user, or auto-detected active GUI user from onPC. */
+	private async resolveTargetUser(term: TerminalSession): Promise<string | undefined> {
+		const configured = this.config.user.trim()
+		if (configured !== '') {
+			try {
+				return validateUser(configured)
+			} catch {
+				return undefined
+			}
+		}
+		const nonce = randomBytes(4).toString('hex')
+		try {
+			const m = await term.query(
+				`Lua "local g=Root().Temp.Cmdlines[1] Printf('MA3KGUI_'..'${nonce}='..tostring(g and g.USER and g.USER.Name or ''))"`,
+				new RegExp(`MA3KGUI_${nonce}=([^\\r\\n]*)`),
+			)
+			const detected = m[1].trim()
+			if (!detected) return undefined
+			return validateUser(detected)
+		} catch (e) {
+			this.log('debug', `could not auto-detect active onPC user: ${(e as Error).message}`)
+			return undefined
+		}
+	}
+
+	/** Log the Terminal session into the target grandMA3 user so CurrentExecPage()/GetExecutor() match their page. */
+	private async loginTerminalUser(term: TerminalSession, explicitUser?: string): Promise<void> {
+		const user = explicitUser ?? (await this.resolveTargetUser(term))
+		if (!user || this.terminal !== term || !term.ready) return
+		if (this.terminalUser.toLowerCase() === user.toLowerCase()) return
+		if (this.terminalUser === '' && user.toLowerCase() === 'admin') {
+			this.terminalUser = 'Admin'
+			return
+		}
+		const password = this.secrets.password ?? ''
+		if (/["\r\n]/.test(password)) {
+			this.log('warn', 'grandMA3 password cannot contain quotes or line breaks; skipping Terminal user login')
+			return
+		}
+		const loginCmd = password ? `Login "${user}" "${password}"` : `Login "${user}"`
+		const nonce = randomBytes(4).toString('hex')
+		try {
+			term.send(loginCmd)
+			const m = await term.query(
+				`Lua "Printf('MA3KWHO_'..'${nonce}='..tostring(CurrentUser() and CurrentUser().Name))"`,
+				new RegExp(`MA3KWHO_${nonce}=([^\\r\\n]+)`),
+			)
+			if (this.terminal !== term) return
+			const actual = m[1].trim()
+			this.terminalUser = actual
+			if (actual.toLowerCase() !== user.toLowerCase()) {
+				this.log(
+					'warn',
+					`grandMA3 Terminal login as "${user}" did not switch user (still "${actual}"); X-key feedback will read "${actual}"'s page`,
+				)
+			} else {
+				this.log('info', `grandMA3 Terminal switched to user "${actual}" for X-key feedback`)
+			}
+		} catch (e) {
+			this.log('warn', `grandMA3 Terminal login as "${user}" failed: ${(e as Error).message}`)
+		}
+	}
+
+	private async onTerminalReady(term: TerminalSession): Promise<void> {
+		this.appearanceImages = new XKeyAppearanceImages()
+		this.terminalUser = ''
+		await this.loginTerminalUser(term)
+		if (this.terminal !== term || !term.ready) return
+		this.startPolling(term)
+		void this.probe()
+	}
+
+	private applyXKeysSnapshot(snap: XKeysSnapshot): void {
+		const sig = snapshotSignature(snap)
+		if (sig === this.xkeysSig) return
+		this.xkeys = snap
+		this.xkeysSig = sig
+		this.setVariableValues(snapshotToVariableValues(snap))
+		this.checkFeedbacks('xkey_assigned', 'xkey_active', 'xkey_appearance')
+	}
+
+	private async applyXKeysWithAppearance(term: TerminalSession, snap: XKeysSnapshot): Promise<void> {
+		const images = this.appearanceImages
+		this.applyXKeysSnapshot(images.withColors(snap))
+		if ((await images.refreshOne(term, snap)) && this.terminal === term && this.appearanceImages === images) {
+			this.applyXKeysSnapshot(images.withColors(snap))
+		}
+	}
+
+	private async readXKeys(term: TerminalSession, previous?: XKeysPoll): Promise<XKeysPoll> {
+		const nonce = randomBytes(4).toString('hex')
+		const lines = await term.queryLines(
+			buildXKeysPollLua(nonce, previous?.fingerprint),
+			new RegExp(`XK[RE]_${nonce}=`),
+			new RegExp(`XKE_${nonce}=-?\\d{1,19}$`),
+			2500,
+		)
+		return parseXKeysLines(lines, nonce, previous)
+	}
+
+	private async pollXKeys(term: TerminalSession): Promise<void> {
+		if (this.polling || this.terminal !== term || !term.ready) return
+		this.polling = true
+		try {
+			let result = await this.readXKeys(term, this.lastXKeysPoll)
+			if (this.terminal !== term) return
+			const { guiUser } = result.snapshot
+			// In auto-detect user mode, follow the active GUI user if someone switches users on onPC.
+			if (
+				this.config.user.trim() === '' &&
+				guiUser !== '' &&
+				guiUser.toLowerCase() !== this.terminalUser.toLowerCase()
+			) {
+				try {
+					const nextUser = validateUser(guiUser)
+					await this.loginTerminalUser(term, nextUser)
+					if (this.terminal !== term || !term.ready) return
+					result = await this.readXKeys(term)
+				} catch {
+					// Keep the snapshot we already parsed if switching failed.
+				}
+			}
+			if (this.terminal !== term || !term.ready) return
+			this.lastXKeysPoll = result
+			await this.applyXKeysWithAppearance(term, result.snapshot)
+		} catch (e) {
+			this.log('debug', `X-key feedback poll failed: ${(e as Error).message}`)
+		} finally {
+			if (this.terminal === term) this.polling = false
+		}
 	}
 
 	/** Auto mode: send a nonce to this instance's global variable over OSC and read & delete it via Terminal. */
@@ -306,7 +534,23 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			if (sentAny && this.config.transport === 'osc' && this.pendingReleases.size > 0) {
 				await this.flushPendingReleases()
 			}
+			if (sentAny && this.shouldQuickPoll(target)) {
+				this.scheduleQuickPoll()
+			}
 		})
+	}
+
+	private shouldQuickPoll(target: KeyTarget): boolean {
+		if (target.kind === 'keycode') {
+			return /^X([1-9]|1[0-6])$/.test(target.keyCode) || target.keyCode === 'PAGE_UP' || target.keyCode === 'PAGE_DOWN'
+		}
+		if (target.kind === 'exec') {
+			return (
+				(target.executorIndex >= 191 && target.executorIndex <= 198) ||
+				(target.executorIndex >= 291 && target.executorIndex <= 298)
+			)
+		}
+		return false
 	}
 
 	/** Press, release or tap a cataloged grandMA3 hardware key or special executor. */

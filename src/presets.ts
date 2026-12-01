@@ -1,35 +1,41 @@
-import type { CompanionPresetDefinitions, CompanionPresetSection } from '@companion-module/base'
+import type {
+	CompanionPresetDefinition,
+	CompanionPresetDefinitions,
+	CompanionPresetSection,
+} from '@companion-module/base'
 import type { ModuleSchema } from './main.js'
 import type ModuleInstance from './main.js'
-import { MA_KEYS, type KeyCategory } from './keys.js'
+import { MA_KEYS, MA_KEY_MAP, type KeyCategory, type MaKey } from './keys.js'
+import { XKEY_COUNT, XKEY_EXECUTORS } from './xkeys.js'
+import { MA_LOGO_PNG64 } from './icons.js'
 
-const KEYPAD_KEYS = [
-	'NUM7',
-	'NUM8',
-	'NUM9',
-	'STORE',
-	'NUM4',
-	'NUM5',
-	'NUM6',
-	'CLEAR',
+const NUMBERS_SYNTAX_KEYS: ReadonlyArray<string> = [
+	'NUM0',
 	'NUM1',
 	'NUM2',
 	'NUM3',
-	'MA',
-	'NUM0',
+	'NUM4',
+	'NUM5',
+	'NUM6',
+	'NUM7',
+	'NUM8',
+	'NUM9',
+	'SLASH',
+	'PLUS',
+	'MINUS',
 	'DOT',
-	'PLEASE',
+	'THRU',
+	'IF',
+	'AT',
 ]
 
-const CATEGORY_GROUPS: ReadonlyArray<{ id: KeyCategory; name: string }> = [
-	{ id: 'command', name: 'Command & edit' },
-	{ id: 'syntax', name: 'Syntax & numbers' },
-	{ id: 'objects', name: 'Objects' },
+const COMMAND_EXTRA_KEYS: ReadonlyArray<string> = ['ON', 'OFF', 'GOTO']
+const COMMAND_EXTRA_SET = new Set<string>(COMMAND_EXTRA_KEYS)
+
+const OTHER_PROGRAMMING_CATEGORIES: ReadonlyArray<{ id: KeyCategory; name: string }> = [
 	{ id: 'playback', name: 'Playback' },
 	{ id: 'modes', name: 'Modes & system' },
 	{ id: 'navigation', name: 'Navigation, grid & MAtricks' },
-	{ id: 'xkeys', name: 'X-Keys' },
-	{ id: 'encoders', name: 'Encoders' },
 	{ id: 'displays', name: 'onPC displays' },
 	{ id: 'special_exec', name: 'Special executors' },
 ]
@@ -46,40 +52,140 @@ const COLORS: Record<string, number> = {
 	CLEAR: 0xb08a00,
 	PLEASE: 0x007a2a,
 	ESC: 0x404040,
-	MA: 0x8a8a8a,
-	MA2: 0x8a8a8a,
 	SPECIAL_GRAND_KNOB: 0x8a0000,
+}
+
+const KEY_TEXT_SIZE_STANDARD = 16
+const KEY_TEXT_SIZE_COMPACT = 14
+
+function keyTextSize(label: string): number {
+	const maxWord = Math.max(...label.split(/[\s/]+/).map((w) => w.length))
+	return maxWord <= 7 && label.length <= 10 ? KEY_TEXT_SIZE_STANDARD : KEY_TEXT_SIZE_COMPACT
+}
+
+function makeKeyPreset(key: MaKey): CompanionPresetDefinition<ModuleSchema> {
+	const isToggle = key.kind === 'shortcuts_toggle'
+	const isMaLogo = key.id === 'MA'
+	return {
+		type: 'simple',
+		name: key.label,
+		style: {
+			text: isMaLogo ? '' : key.label,
+			size: keyTextSize(key.label),
+			color: 0xffffff,
+			bgcolor: COLORS[key.id] ?? 0x1a1a1a,
+			show_topbar: false,
+			...(isMaLogo ? { png64: MA_LOGO_PNG64, pngalignment: 'center:center' as const } : {}),
+		},
+		steps: [
+			isToggle
+				? {
+						down: [{ actionId: 'ma_key', options: { key: key.id, phase: 'tap' } }],
+						up: [],
+					}
+				: {
+						down: [{ actionId: 'ma_key', options: { key: key.id, phase: 'down' } }],
+						up: [{ actionId: 'ma_key', options: { key: key.id, phase: 'up' } }],
+					},
+		],
+		feedbacks: [],
+	}
 }
 
 export function UpdatePresets(self: ModuleInstance): void {
 	const presets: CompanionPresetDefinitions<ModuleSchema> = {}
+	const connLabel = self.label
 
-	for (const key of MA_KEYS) {
-		const isToggle = key.kind === 'shortcuts_toggle'
-		presets[`key_${key.id}`] = {
+	const registerKeys = (keyIds: ReadonlyArray<string>, prefix = 'key_'): string[] => {
+		const ids: string[] = []
+		for (const id of keyIds) {
+			const key = MA_KEY_MAP.get(id)
+			if (!key) continue
+			const presetId = `${prefix}${id}`
+			presets[presetId] = makeKeyPreset(key)
+			ids.push(presetId)
+		}
+		return ids
+	}
+
+	// Live X-Keys presets (X1..X8 = Exec 291..298, X9..X16 = Exec 191..198).
+	// Deliberately omit previewStyle so Companion renders live variables & feedbacks
+	// in real time inside the Presets sidebar as well as on placed buttons.
+	const liveXKeyTopIds: string[] = []
+	const liveXKeyBottomIds: string[] = []
+	for (let i = 1; i <= XKEY_COUNT; i++) {
+		const exec = XKEY_EXECUTORS[i - 1]
+		const presetId = `xkey_live_${i}`
+		if (i <= 8) liveXKeyTopIds.push(presetId)
+		else liveXKeyBottomIds.push(presetId)
+		presets[presetId] = {
 			type: 'simple',
-			name: key.label,
+			name: `X${i} live (Exec ${exec})`,
 			style: {
-				text: key.label,
-				size: 'auto',
-				color: 0xffffff,
-				bgcolor: COLORS[key.id] ?? 0x1a1a1a,
+				text: `$(${connLabel}:x${i}_label)`,
+				size: KEY_TEXT_SIZE_COMPACT,
+				color: 0xcccccc,
+				bgcolor: 0x1a1a1a,
 				show_topbar: false,
 			},
 			steps: [
-				isToggle
-					? {
-							down: [{ actionId: 'ma_key', options: { key: key.id, phase: 'tap' } }],
-							up: [],
-						}
-					: {
-							down: [{ actionId: 'ma_key', options: { key: key.id, phase: 'down' } }],
-							up: [{ actionId: 'ma_key', options: { key: key.id, phase: 'up' } }],
-						},
+				{
+					down: [{ actionId: 'ma_key', options: { key: `X${i}`, phase: 'down' } }],
+					up: [{ actionId: 'ma_key', options: { key: `X${i}`, phase: 'up' } }],
+				},
 			],
-			feedbacks: [],
+			feedbacks: [
+				{
+					feedbackId: 'xkey_assigned',
+					options: { xkey: i },
+					style: { bgcolor: 0x2b3a4a, color: 0xffffff },
+				},
+				{
+					feedbackId: 'xkey_appearance',
+					options: { xkey: i },
+				},
+				{
+					feedbackId: 'xkey_active',
+					options: { xkey: i },
+					style: { bgcolor: 0x008a2e, color: 0xffffff },
+				},
+			],
 		}
 	}
+
+	presets['xkey_page_display'] = {
+		type: 'simple',
+		name: 'Current Page (live)',
+		style: {
+			text: `Page $(${connLabel}:page_number)\\n$(${connLabel}:page_name)`,
+			size: KEY_TEXT_SIZE_COMPACT,
+			color: 0xffffff,
+			bgcolor: 0x202020,
+			show_topbar: false,
+		},
+		steps: [],
+		feedbacks: [],
+	}
+
+	// Companion registers each preset tile with a draggable ID derived from presetId,
+	// so every group must use globally unique preset IDs (e.g. xkeys_PAGE_* vs key_PAGE_*).
+	const xkeysPageIds = ['xkey_page_display', ...registerKeys(['PAGE_DOWN', 'PAGE_UP'], 'xkeys_')]
+
+	// Programming subsections (keeping key_* preset IDs stable for existing linked buttons).
+	const numbersSyntaxIds = registerKeys(NUMBERS_SYNTAX_KEYS)
+	const commandIds = registerKeys([
+		...MA_KEYS.filter((k) => k.category === 'command').map((k) => k.id),
+		...COMMAND_EXTRA_KEYS,
+	])
+	const objectIds = registerKeys(
+		MA_KEYS.filter((k) => k.category === 'objects' && !COMMAND_EXTRA_SET.has(k.id)).map((k) => k.id),
+	)
+	const otherProgrammingGroups = OTHER_PROGRAMMING_CATEGORIES.map((g) => ({
+		id: g.id,
+		name: g.name,
+		type: 'simple' as const,
+		presets: registerKeys(MA_KEYS.filter((k) => k.category === g.id).map((k) => k.id)),
+	}))
 
 	const execDefinitions = EXECUTOR_ROWS.map((row) => {
 		const ids: string[] = []
@@ -92,7 +198,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 				name: `Exec ${num}`,
 				style: {
 					text: `Exec\\n${num}`,
-					size: 'auto',
+					size: KEY_TEXT_SIZE_STANDARD,
 					color: 0xffffff,
 					bgcolor: 0x1a1a1a,
 					show_topbar: false,
@@ -109,24 +215,54 @@ export function UpdatePresets(self: ModuleInstance): void {
 		return { id: row.id, name: row.name, type: 'simple' as const, presets: ids }
 	})
 
-	const known = new Set(MA_KEYS.map((k) => k.id))
 	const structure: CompanionPresetSection[] = [
 		{
-			id: 'keys',
-			name: 'grandMA3 keys',
+			id: 'xkeys_live',
+			name: 'X-Keys row (live feedback)',
 			definitions: [
 				{
-					id: 'keypad',
-					name: 'Keypad',
-					type: 'simple' as const,
-					presets: KEYPAD_KEYS.filter((id) => known.has(id)).map((id) => `key_${id}`),
+					id: 'xkeys_row_top',
+					name: 'Top row (X1–X8 · Exec 291–298)',
+					type: 'simple',
+					presets: liveXKeyTopIds,
 				},
-				...CATEGORY_GROUPS.map((g) => ({
-					id: g.id,
-					name: g.name,
-					type: 'simple' as const,
-					presets: MA_KEYS.filter((k) => k.category === g.id).map((k) => `key_${k.id}`),
-				})),
+				{
+					id: 'xkeys_row_bottom',
+					name: 'Bottom row (X9–X16 · Exec 191–198)',
+					type: 'simple',
+					presets: liveXKeyBottomIds,
+				},
+				{
+					id: 'xkeys_page',
+					name: 'Page indicator & navigation',
+					type: 'simple',
+					presets: xkeysPageIds,
+				},
+			],
+		},
+		{
+			id: 'programming',
+			name: 'Programming',
+			definitions: [
+				{
+					id: 'numbers_syntax',
+					name: 'Numbers & syntax',
+					type: 'simple',
+					presets: numbersSyntaxIds,
+				},
+				{
+					id: 'commands',
+					name: 'Commands',
+					type: 'simple',
+					presets: commandIds,
+				},
+				{
+					id: 'objects',
+					name: 'Objects',
+					type: 'simple',
+					presets: objectIds,
+				},
+				...otherProgrammingGroups,
 			],
 		},
 		{
